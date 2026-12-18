@@ -40,8 +40,9 @@ flowchart TD
   - a fork PR and a run on an issue stay as they are
 - **`CARRY_PASS`**: a PASS carries over a merge of `BASE` into the PR when the PR's own diff is unchanged
   - own diff: from its merge-base with `BASE` to its head, compared by `git patch-id --verbatim`
-  - unchanged: the judge posts "PASS carried from <sha>", skips the model, and merges once the checks are green
-  - changed, or GitHub won't give the diff: the model judges as usual
+  - unchanged, and every check green after up to 10 min: the judge posts "PASS carried from <sha>", skips the model, and merges
+  - changed, a check red or still running, or GitHub won't give the diff: the model judges as usual
+  - a check that hasn't started yet doesn't count: set `CHECKS_WORKFLOW` or `REQUIRED_CHECK` so the judge waits for CI
 - **`FIX_ALL_PRS`**: a judge FAIL on a PR a person opened goes to the worker, as on an agent's PR
   - back to draft and `@claude fix`, up to twice; a third FAIL goes to the owner
   - off: the FAIL card stays on the PR for whoever opened it

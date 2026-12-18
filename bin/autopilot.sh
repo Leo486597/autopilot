@@ -314,7 +314,8 @@ hand_back() {
     return
   fi
   run gh pr ready "$pr" -R "$REPO" --undo
-  run gh pr comment "$pr" -R "$REPO" --body "@claude fix the judge's findings in its \`### Judge: FAIL · $sha\` card above, then run gh pr ready again."
+  # Name the sha short, without the card's heading: a full card line here would count as one more FAIL
+  run gh pr comment "$pr" -R "$REPO" --body "@claude fix the judge's findings in its FAIL card on ${sha:0:7} above, then run gh pr ready again."
   echo "hand-back: #$pr to the worker, FAIL $fails of 3" >&2
 }
 
@@ -333,7 +334,7 @@ wait_settled() {
         | select((.workflowName // ((.context // "") | split(" / ")[0])) != "judge")
         | select((.status // "COMPLETED") != "COMPLETED" or ((.state // "") | IN("PENDING", "EXPECTED")))] | length == 0' >/dev/null \
       && return 0
-    sleep 30
+    sleep "${AUTOPILOT_POLL:-30}"   # the tests set 0
   done
 }
 
@@ -349,7 +350,9 @@ carry() {
   [[ "$from" != "$sha" ]] || return 0
   id=$(own_diff_id "$sha")
   [[ -n "$id" && "$id" == "$(own_diff_id "$from")" ]] || return 0
+  # Carry only onto green checks: a BASE merge that broke them is the model's to FAIL and the worker's to fix
   wait_settled "$pr"
+  [[ -z "$(red_checks "$pr" || echo unreadable)" ]] || return 0
   run gh api "repos/$REPO/issues/$pr/comments" --silent -f body="$MARK
 ### Judge: PASS · $sha
 Carried  PASS carried from ${from:0:7}: the PR's own diff is unchanged (patch-id ${id:0:12}); only \`$BASE\` was merged in, so the model didn't run again."
@@ -365,13 +368,12 @@ restrict() {
   [[ -n "$head" && "$head" == "$REPO" ]] && echo false || echo true
 }
 
-merge() {
-  local pr=$1 sha=$2 why=${3:-} red
-  # Every check but the judge's own must have passed, from every run; pending counts as not green. A CANCELLED check
-  # whose workflow has a newer run proves nothing, so it is left out. REQUIRED_CHECK must have run green: a draft's run
-  # that skipped every job proves nothing.
-  # A check is a check run (GitHub Actions) or a commit status named "<workflow> / <job> (<event>)" (a self-hosted mirror)
-  red=$(gh pr view "$pr" -R "$REPO" --json statusCheckRollup | jq -r --arg req "$REQUIRED_CHECK" 'def run: (.detailsUrl // .targetUrl // "") | capture("/runs/(?<r>[0-9]+)").r | tonumber;
+# The checks on <pr> that aren't green, comma-separated; empty when it may merge. Every check but the judge's own must
+# have passed, from every run; pending counts as not green. A CANCELLED check whose workflow has a newer run proves
+# nothing, so it is left out. REQUIRED_CHECK must have run green: a draft's run that skipped every job proves nothing.
+# A check is a check run (GitHub Actions) or a commit status named "<workflow> / <job> (<event>)" (a self-hosted mirror)
+red_checks() {
+  gh pr view "$1" -R "$REPO" --json statusCheckRollup | jq -r --arg req "$REQUIRED_CHECK" 'def run: (.detailsUrl // .targetUrl // "") | capture("/runs/(?<r>[0-9]+)").r | tonumber;
         def wf: if (.workflowName // "") != "" then .workflowName else ((.context // "") | split(" / ")[0]) end;
         def nm: .name // ((.context // "") | capture("^.+? / (?<j>.+) \\([a-z_]+\\)$").j // .context);
         [.statusCheckRollup[] | select(wf != "judge")] as $c
@@ -379,8 +381,12 @@ merge() {
         | select((.conclusion // .state) | IN("SUCCESS", "SKIPPED", "NEUTRAL") | not)
         | nm]
         + (if $req == "" or any(.statusCheckRollup[]; nm == $req and (.conclusion // .state) == "SUCCESS") then [] else ["\($req) (never ran ready)"] end)
-        | join(", ")') \
-    || { to_owner "$pr" "didn't merge" "GitHub wouldn't show its checks."; return; }
+        | join(", ")'
+}
+
+merge() {
+  local pr=$1 sha=$2 why=${3:-} red
+  red=$(red_checks "$pr") || { to_owner "$pr" "didn't merge" "GitHub wouldn't show its checks."; return; }
   if [[ -n "$red" ]]; then
     to_owner "$pr" "didn't merge" "${why:+$why
 

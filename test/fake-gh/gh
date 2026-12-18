@@ -4,7 +4,7 @@
 set -euo pipefail
 case "$*" in
   "pr view "*"--json comments"*) cat "$FAKE/comments.json" ;;
-  "pr view "*"--json statusCheckRollup"*) echo '{"statusCheckRollup":[]}' ;;
+  "pr view "*"--json statusCheckRollup"*) [[ -f "$FAKE/checks.json" ]] && cat "$FAKE/checks.json" || echo '{"statusCheckRollup":[]}' ;;
   "pr view "*"--json headRefName"*) cat "$FAKE/branch" ;;
   "api -H Accept: application/vnd.github.diff repos/"*"/compare/"*)
     last=${!#}; f="$FAKE/diff-${last##*...}";[[ -f "$f" ]] && cat "$f" || { echo "gh: 404" >&2; exit 1; } ;;

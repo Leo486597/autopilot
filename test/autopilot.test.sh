@@ -4,7 +4,7 @@ set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 FAKE=$(mktemp -d); export FAKE
 trap 'rm -rf "$FAKE"' EXIT
-export PATH="$ROOT/test/fake-gh:$PATH" GITHUB_REPOSITORY=o/r OWNER=leo BOT=agent DRY=1
+export PATH="$ROOT/test/fake-gh:$PATH" GITHUB_REPOSITORY=o/r OWNER=leo BOT=agent DRY=1 AUTOPILOT_POLL=0
 OLD=1111111111111111111111111111111111111111
 NEW=2222222222222222222222222222222222222222
 fails=0
@@ -16,12 +16,17 @@ check() {   # check <name> <want> <got>
 has() {   # has <name> <text> <output>: the output holds the text
   if [[ "$3" == *"$2"* ]]; then echo "ok   $1"; else echo "FAIL $1"; echo "  want a line with: $2"; echo "  got: $3"; fails=$((fails + 1)); fi
 }
-comments() {   # comments <author>:<verdict>:<sha> ...: the PR's comments, each a judge card
-  local c out=()
+comments() {   # comments <author>:<PASS|UNSURE|FAIL|handback>:<sha> ...: the PR's comments, a judge card or a hand-back each
+  local c b out=()
   for c in "$@"; do
-    out+=("$(jq -n --arg a "${c%%:*}" --arg b "<!-- agent -->
+    if [[ $(cut -d: -f2 <<<"$c") == handback ]]; then
+      b=$HANDBACK   # the comment hand_back posted in the first-FAIL test, so the test follows its wording
+    else
+      b="<!-- agent -->
 ### Judge: $(cut -d: -f2 <<<"$c") · ${c##*:}
-Asked    something" '{author: {login: $a}, createdAt: "2026-12-18T05:00:00Z", body: $b}')")
+Asked    something"
+    fi
+    out+=("$(jq -n --arg a "${c%%:*}" --arg b "$b" '{author: {login: $a}, createdAt: "2026-12-18T05:00:00Z", body: $b}')")
   done
   printf '%s\n' "${out[@]}" | jq -s '{comments: .}' > "$FAKE/comments.json"
 }
@@ -53,6 +58,14 @@ has "the app's login in its REST form counts" "$OLD" "$(CARRY_PASS=1 ap carry 7 
 comments agent:PASS:$NEW
 check "PASS already on this sha: nothing" "" "$(CARRY_PASS=1 ap carry 7 $NEW 2>&1)"
 comments agent:PASS:$OLD
+echo '{"statusCheckRollup":[{"workflowName":"ci","name":"test","status":"COMPLETED","conclusion":"FAILURE"}]}' > "$FAKE/checks.json"
+check "the BASE merge broke a check: the model judges" "" "$(CARRY_PASS=1 ap carry 7 $NEW 2>&1)"
+echo '{"statusCheckRollup":[{"workflowName":"ci","name":"test","status":"IN_PROGRESS","conclusion":null}]}' > "$FAKE/checks.json"
+check "a check still running after the wait: the model judges" "" "$(CARRY_PASS=1 ap carry 7 $NEW 2>&1)"
+echo '{"statusCheckRollup":[{"workflowName":"judge","name":"autopilot / judge","status":"IN_PROGRESS","conclusion":null},
+  {"workflowName":"ci","name":"test","status":"COMPLETED","conclusion":"SUCCESS"}]}' > "$FAKE/checks.json"
+has "green but for the judge's own run: carries" "$OLD" "$(CARRY_PASS=1 ap carry 7 $NEW 2>/dev/null)"
+rm "$FAKE/checks.json"
 rm "$FAKE/diff-$NEW"
 check "GitHub won't give the diff: the model judges" "" "$(CARRY_PASS=1 ap carry 7 $NEW 2>/dev/null)"
 
@@ -76,8 +89,13 @@ out=$(ap settle 7 $NEW $SINCE 2>&1)
 check "off: a person's PR keeps its FAIL card only" "done" "$out"
 out=$(FIX_ALL_PRS=1 ap settle 7 $NEW $SINCE 2>&1)
 has "on, first FAIL: back to draft" "DRY: gh pr ready 7 -R o/r --undo" "$out"
-has "on, first FAIL: the worker gets the findings" "@claude fix the judge's findings in its \`### Judge: FAIL · $NEW\` card" "$out"
-comments agent:FAIL:$OLD agent:FAIL:$OLD agent:FAIL:$NEW
+has "on, first FAIL: the worker gets the findings" "@claude fix the judge's findings in its FAIL card on ${NEW:0:7}" "$out"
+HANDBACK=$(sed -n 's/^DRY: gh pr comment 7 -R o\/r --body //p' <<<"$out")
+comments agent:FAIL:$OLD agent:handback:$OLD agent:FAIL:$NEW
+out=$(FIX_ALL_PRS=1 ap settle 7 $NEW $SINCE 2>&1)
+has "on, second FAIL after a hand-back: handed back again" "@claude fix the judge's findings" "$out"
+check "on, second FAIL after a hand-back: not to the owner" "" "$(grep -F 'needs you' <<<"$out")"
+comments agent:FAIL:$OLD agent:handback:$OLD agent:FAIL:$OLD agent:handback:$OLD agent:FAIL:$NEW
 out=$(FIX_ALL_PRS=1 ap settle 7 $NEW $SINCE 2>&1)
 has "on, third FAIL: to the owner" "needs you: the judge failed it three times" "$out"
 check "on, third FAIL: no fourth hand-back" "" "$(grep -F '@claude fix' <<<"$out")"
