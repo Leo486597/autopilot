@@ -6,6 +6,8 @@
 #   autopilot.sh settle <pr> <sha> <since>  after the judge: merge a PASS; print `vote` for an UNSURE the voters decide
 #   autopilot.sh tally <pr> <sha>   merge on 2 of 3 MERGE votes, else hand the PR to the owner; ping them either way
 #   autopilot.sh wait-checks <sha>  wait for CHECKS_WORKFLOW's run on <sha> to finish
+#   autopilot.sh carry <pr> <sha>   CARRY_PASS: post a PASS on <sha> carried from the last one if the PR's own diff is unchanged
+#   autopilot.sh restrict [<pr>]    print the worker's restrict_untrusted_prs: false only for a same-repo PR under TRUST_SAME_REPO_PRS
 #   autopilot.sh board              set every issue's Stage column on the project boards (BOARD_PROJECTS)
 #   autopilot.sh unconflict         ask the worker to merge BASE into each ready PR that now conflicts with it
 #   autopilot.sh review <pr>        add a merged PR to the review list by hand (REVIEW_LIST)
@@ -40,10 +42,13 @@ REPO=${GITHUB_REPOSITORY:-$(gh repo view --json nameWithOwner --jq .nameWithOwne
 : "${WORKER_SETUP:=}"                     # command run before the worker starts
 : "${MERGE_METHOD:=merge}"                 # how a PR lands: merge | squash (one commit: PR title + body) | rebase
 : "${PACKAGE:=Leo486597/autopilot}"       # where the shared workflows come from; the sweep checks it for a newer major
+: "${TRUST_SAME_REPO_PRS:=0}"             # 1: the worker may run code (node, tests) on a PR whose branch is in this repo, not a fork
+: "${CARRY_PASS:=0}"                      # 1: a PASS carries over a BASE merge that leaves the PR's own diff unchanged
+: "${FIX_ALL_PRS:=0}"                     # 1: a judge FAIL on a person's PR goes to the worker too, as on an agent's PR
 case "$MERGE_METHOD" in merge|squash|rebase) ;; *) echo "autopilot: MERGE_METHOD must be merge, squash or rebase (got '$MERGE_METHOD')" >&2; exit 2 ;; esac
 export REPO OWNER BASE NEEDS_LABEL BUILDABLE
 SETTINGS="OWNER BASE NEEDS_LABEL BUILDABLE AT_ONCE CLASSIFY_PER_DAY IDLE_DAYS REVIEW_LIST CHECKS_WORKFLOW REQUIRED_CHECK
-  BOARD_PROJECTS BOARD_ROUTE MODEL JUDGE_PREPARE WORKER_SETUP MERGE_METHOD PACKAGE"
+  BOARD_PROJECTS BOARD_ROUTE MODEL JUDGE_PREPARE WORKER_SETUP MERGE_METHOD PACKAGE TRUST_SAME_REPO_PRS CARRY_PASS FIX_ALL_PRS"
 
 MARK='<!-- agent -->'
 LOCK=locks/dispatch  # a ref only one dispatcher holds: the refs API refuses to create one that exists
@@ -284,19 +289,91 @@ settle() {
   case $(verdict "$pr" "$sha" "$3") in
     PASS) merge "$pr" "$sha" ;;
     UNSURE) echo vote; return ;;
-    FAIL) ;;   # the judge already handed it back or to the owner
+    FAIL) [[ "$FIX_ALL_PRS" != 1 ]] || hand_back "$pr" "$sha" ;;   # an agent's PR: the judge already handed it back or to the owner
     none) to_owner "$pr" "has no verdict" "The judge ended without a readable card on ${sha:0:7}. Its run is under Actions → judge." ;;
   esac
   echo done
 }
 
-merge() {
-  local pr=$1 sha=$2 why=${3:-} red
-  # Every check but the judge's own must have passed, from every run; pending counts as not green. A CANCELLED check
-  # whose workflow has a newer run proves nothing, so it is left out. REQUIRED_CHECK must have run green: a draft's run
-  # that skipped every job proves nothing.
-  # A check is a check run (GitHub Actions) or a commit status named "<workflow> / <job> (<event>)" (a self-hosted mirror)
-  red=$(gh pr view "$pr" -R "$REPO" --json statusCheckRollup | jq -r --arg req "$REQUIRED_CHECK" 'def run: (.detailsUrl // .targetUrl // "") | capture("/runs/(?<r>[0-9]+)").r | tonumber;
+# The judge's own cards on <pr>, oldest first, as `<verdict> <sha>` lines: only the app's comments count, since anyone can
+# type a card
+cards() {
+  gh pr view "$1" -R "$REPO" --json comments | jq -r --arg bot "${BOT:-}" '.comments[]
+    | select($bot != "" and (.author.login | IN($bot, $bot + "[bot]")))
+    | .body | capture("### Judge: (?<v>PASS|UNSURE|FAIL) · (?<sha>[0-9a-f]{40})")? | "\(.v) \(.sha)"'
+}
+
+# FIX_ALL_PRS: a FAIL on a person's PR goes to the worker like an agent's: back to draft and `@claude fix`, up to twice;
+# a third FAIL goes to the owner. A `claude/` branch is left to the judge's prompt, which already does this.
+hand_back() {
+  local pr=$1 sha=$2 fails
+  [[ $(gh pr view "$pr" -R "$REPO" --json headRefName --jq .headRefName) != claude/* ]] || return 0
+  fails=$(cards "$pr" | grep -c '^FAIL ' || true)
+  if (( fails >= 3 )); then
+    to_owner "$pr" "needs you: the judge failed it three times" "The worker has had its two retries on ${sha:0:7}."
+    return
+  fi
+  run gh pr ready "$pr" -R "$REPO" --undo
+  # Name the sha short, without the card's heading: a full card line here would count as one more FAIL
+  run gh pr comment "$pr" -R "$REPO" --body "@claude fix the judge's findings in its FAIL card on ${sha:0:7} above, then run gh pr ready again."
+  echo "hand-back: #$pr to the worker, FAIL $fails of 3" >&2
+}
+
+# The patch-id of a PR's own changes at <sha>: the diff from its merge-base with BASE. Whitespace counts (--verbatim):
+# an indent change in YAML or Python is a real change. Empty when GitHub won't give the diff (too large, gone)
+own_diff_id() {
+  gh api -H "Accept: application/vnd.github.diff" "repos/$REPO/compare/$BASE...$1" 2>/dev/null \
+    | git patch-id --verbatim | cut -d' ' -f1 || true
+}
+
+# Wait up to 10 min for every check on <pr> but the judge's to finish: a carried PASS skips the model's minutes, and a
+# merge counts a pending check as red
+wait_settled() {
+  for _ in $(seq 20); do
+    gh pr view "$1" -R "$REPO" --json statusCheckRollup | jq -e '[.statusCheckRollup[]
+        | select((.workflowName // ((.context // "") | split(" / ")[0])) != "judge")
+        | select((.status // "COMPLETED") != "COMPLETED" or ((.state // "") | IN("PENDING", "EXPECTED")))] | length == 0' >/dev/null \
+      && return 0
+    sleep "${AUTOPILOT_POLL:-30}"   # the tests set 0
+  done
+}
+
+# CARRY_PASS: when the judge's last card is a PASS and the PR's own diff at <sha> has the same patch-id as at that PASS
+# (only BASE was merged in), post a PASS on <sha> carried from it and print its sha; `settle` then merges as on any PASS.
+# Prints nothing, and the model judges as usual, on anything else
+carry() {
+  local pr=$1 sha=$2 last from id
+  [[ "$CARRY_PASS" == 1 ]] || return 0
+  last=$(cards "$pr" | tail -1)
+  [[ "$last" == PASS\ * ]] || return 0
+  from=${last#PASS }
+  [[ "$from" != "$sha" ]] || return 0
+  id=$(own_diff_id "$sha")
+  [[ -n "$id" && "$id" == "$(own_diff_id "$from")" ]] || return 0
+  # Carry only onto green checks: a BASE merge that broke them is the model's to FAIL and the worker's to fix
+  wait_settled "$pr"
+  [[ -z "$(red_checks "$pr" || echo unreadable)" ]] || return 0
+  run gh api "repos/$REPO/issues/$pr/comments" --silent -f body="$MARK
+### Judge: PASS · $sha
+Carried  PASS carried from ${from:0:7}: the PR's own diff is unchanged (patch-id ${id:0:12}); only \`$BASE\` was merged in, so the model didn't run again."
+  echo "$from"
+}
+
+# The worker's restrict_untrusted_prs. `true` (the action's own default) unless TRUST_SAME_REPO_PRS is on and <pr> is a
+# PR whose branch is in this repo: only collaborators and the app can push there. A fork PR, an issue, or a failed
+# lookup stays restricted
+restrict() {
+  local head=""
+  [[ "$TRUST_SAME_REPO_PRS" == 1 && -n "${1:-}" ]] && head=$(gh api "repos/$REPO/pulls/$1" --jq '.head.repo.full_name // ""' 2>/dev/null || true)
+  [[ -n "$head" && "$head" == "$REPO" ]] && echo false || echo true
+}
+
+# The checks on <pr> that aren't green, comma-separated; empty when it may merge. Every check but the judge's own must
+# have passed, from every run; pending counts as not green. A CANCELLED check whose workflow has a newer run proves
+# nothing, so it is left out. REQUIRED_CHECK must have run green: a draft's run that skipped every job proves nothing.
+# A check is a check run (GitHub Actions) or a commit status named "<workflow> / <job> (<event>)" (a self-hosted mirror)
+red_checks() {
+  gh pr view "$1" -R "$REPO" --json statusCheckRollup | jq -r --arg req "$REQUIRED_CHECK" 'def run: (.detailsUrl // .targetUrl // "") | capture("/runs/(?<r>[0-9]+)").r | tonumber;
         def wf: if (.workflowName // "") != "" then .workflowName else ((.context // "") | split(" / ")[0]) end;
         def nm: .name // ((.context // "") | capture("^.+? / (?<j>.+) \\([a-z_]+\\)$").j // .context);
         [.statusCheckRollup[] | select(wf != "judge")] as $c
@@ -304,8 +381,12 @@ merge() {
         | select((.conclusion // .state) | IN("SUCCESS", "SKIPPED", "NEUTRAL") | not)
         | nm]
         + (if $req == "" or any(.statusCheckRollup[]; nm == $req and (.conclusion // .state) == "SUCCESS") then [] else ["\($req) (never ran ready)"] end)
-        | join(", ")') \
-    || { to_owner "$pr" "didn't merge" "GitHub wouldn't show its checks."; return; }
+        | join(", ")'
+}
+
+merge() {
+  local pr=$1 sha=$2 why=${3:-} red
+  red=$(red_checks "$pr") || { to_owner "$pr" "didn't merge" "GitHub wouldn't show its checks."; return; }
   if [[ -n "$red" ]]; then
     to_owner "$pr" "didn't merge" "${why:+$why
 
@@ -501,6 +582,8 @@ case "${1:-}" in
   settle) settle "$2" "$3" "$4" ;;
   tally) tally "$2" "$3" ;;
   wait-checks) wait_checks "$2" ;;
+  carry) carry "$2" "$3" ;;
+  restrict) restrict "${2:-}" ;;
   board) board ;;
   unconflict) unconflict ;;
   review) LOCK=locks/review locked review_add "$2" ;;
@@ -514,5 +597,5 @@ case "${1:-}" in
           if [[ -e "$f" ]]; then echo "init: kept $f, already there: merge it by hand"
           else mkdir -p "$(dirname "$f")" && cp "$HERE/template/$f" "$f" && echo "init: added $f"; fi
         done ;;
-  *) sed -n '2,20p' "$0"; exit 64 ;;
+  *) sed -n '2,22p' "$0"; exit 64 ;;
 esac

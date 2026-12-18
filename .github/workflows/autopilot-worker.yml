@@ -52,10 +52,17 @@ jobs:
       - id: prompt
         run: |
           { echo 'text<<__AUTOPILOT_END__'; .autopilot/bin/autopilot.sh prompt system; echo '__AUTOPILOT_END__'; } >> "$GITHUB_OUTPUT"
+      - name: Trust a PR whose branch is in this repo (TRUST_SAME_REPO_PRS)
+        id: trust
+        if: env.TRUST_SAME_REPO_PRS == '1'
+        env:   # the PR's number; empty on an issue
+          N: ${{ github.event.pull_request.number || (github.event.issue.pull_request && github.event.issue.number) || '' }}
+        run: echo "restrict=$(.autopilot/bin/autopilot.sh restrict "$N")" >> "$GITHUB_OUTPUT"
       - uses: anthropics/claude-code-action@v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ steps.app.outputs.token }}
+          restrict_untrusted_prs: ${{ steps.trust.outputs.restrict || 'true' }}   # 'true' is the action's own default
           additional_permissions: |
             actions: read
           allowed_bots: ${{ inputs.bot }}   # the dispatcher's `@claude fix` comes from the app

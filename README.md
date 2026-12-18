@@ -32,6 +32,21 @@ flowchart TD
 - Also included: a daily sweep, auto-merging `BASE` into PRs that a merge left conflicting, a project board kept in
   sync, a review list of what merged without the owner, and releases that start once a locked milestone is done.
 
+**Settings that keep the loop moving**, each off (`0`) until a project sets it to `1` in `.github/autopilot.env`:
+
+- **`TRUST_SAME_REPO_PRS`**: the worker may run code (node, pnpm, tests) on a PR whose branch is in the project's repo
+  - such a branch can only be pushed by collaborators and the app, so the PR's code is the project's own
+  - off: claude-code-action denies those commands when the PR's author isn't confirmed to have write access, the app included
+  - a fork PR and a run on an issue stay as they are
+- **`CARRY_PASS`**: a PASS carries over a merge of `BASE` into the PR when the PR's own diff is unchanged
+  - own diff: from its merge-base with `BASE` to its head, compared by `git patch-id --verbatim`
+  - unchanged, and every check green after up to 10 min: the judge posts "PASS carried from <sha>", skips the model, and merges
+  - changed, a check red or still running, or GitHub won't give the diff: the model judges as usual
+  - a check that hasn't started yet doesn't count: set `CHECKS_WORKFLOW` or `REQUIRED_CHECK` so the judge waits for CI
+- **`FIX_ALL_PRS`**: a judge FAIL on a PR a person opened goes to the worker, as on an agent's PR
+  - back to draft and `@claude fix`, up to twice; a third FAIL goes to the owner
+  - off: the FAIL card stays on the PR for whoever opened it
+
 **See it run:** [autopilot-example](https://github.com/Leo486597/autopilot-example), a tiny project on this flow.
 
 - [Issue #2](https://github.com/Leo486597/autopilot-example/issues/2) there ran itself.
