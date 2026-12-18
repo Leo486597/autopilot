@@ -3,7 +3,9 @@
 # workflow, its prompt and the project's judge additions come from BASE, never from the PR being judged; the PR's code is
 # checked out into pr/ and only read. PASS posts the card and merges; UNSURE asks three fresh voters, and 2 of 3 merge, else
 # it goes to the owner; FAIL on an agent's PR (branch claude/…) puts it back to draft and hands the findings to its worker
-# through `@claude` up to twice, and a third FAIL goes to the owner; a FAIL on anyone else's PR stays on the PR.
+# through `@claude` up to twice, and a third FAIL goes to the owner; a FAIL on anyone else's PR stays on the PR, or with
+# FIX_ALL_PRS gets the same two hand-backs. With CARRY_PASS, a PASS carries over a BASE merge that leaves the PR's own
+# diff unchanged, and the model doesn't run again.
 name: autopilot judge
 on:
   workflow_call:
@@ -48,13 +50,20 @@ jobs:
       - run: .autopilot/bin/autopilot.sh env >> "$GITHUB_ENV"
       - name: Wait for this commit's checks
         run: .autopilot/bin/autopilot.sh wait-checks "$SHA"
+      - name: Carry the last PASS over a BASE merge that left the PR's own diff unchanged (CARRY_PASS)
+        id: carry
+        if: env.CARRY_PASS == '1'
+        continue-on-error: true   # a carry that breaks falls through to the model
+        run: echo "from=$(.autopilot/bin/autopilot.sh carry "$PR" "$SHA")" >> "$GITHUB_OUTPUT"
       - name: Run the project's judge preparation, from BASE
-        if: env.JUDGE_PREPARE != ''
+        if: env.JUDGE_PREPARE != '' && steps.carry.outputs.from == ''
         run: ${{ env.JUDGE_PREPARE }}
       - id: prompt
+        if: steps.carry.outputs.from == ''
         run: |
           { echo 'text<<__AUTOPILOT_END__'; .autopilot/bin/autopilot.sh prompt judge; echo '__AUTOPILOT_END__'; } >> "$GITHUB_OUTPUT"
       - uses: anthropics/claude-code-action@v1
+        if: steps.carry.outputs.from == ''
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           allowed_bots: ${{ inputs.bot }}   # a worker's PR is the app's

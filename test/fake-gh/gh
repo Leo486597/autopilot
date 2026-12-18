@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# A stand-in for gh in test/autopilot.test.sh: answers the reads the tested commands make from files in $FAKE, and
+# fails any other call, so a test never reaches GitHub. Writes never get here: the tests run with DRY=1.
+set -euo pipefail
+case "$*" in
+  "pr view "*"--json comments"*) cat "$FAKE/comments.json" ;;
+  "pr view "*"--json statusCheckRollup"*) echo '{"statusCheckRollup":[]}' ;;
+  "pr view "*"--json headRefName"*) cat "$FAKE/branch" ;;
+  "api -H Accept: application/vnd.github.diff repos/"*"/compare/"*)
+    last=${!#}; f="$FAKE/diff-${last##*...}";[[ -f "$f" ]] && cat "$f" || { echo "gh: 404" >&2; exit 1; } ;;
+  "api repos/"*"/pulls/"*) [[ -f "$FAKE/head-repo" ]] && cat "$FAKE/head-repo" || { echo "gh: 404" >&2; exit 1; } ;;
+  *) echo "fake gh: unexpected call: gh $*" >&2; exit 99 ;;
+esac
